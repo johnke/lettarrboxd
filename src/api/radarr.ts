@@ -157,20 +157,58 @@ export async function getAllRequiredTagIds(): Promise<number[]> {
     return tagIds;
 }
 
+// Radarr pages exclusions at 10 per request by default, which would silently
+// truncate the set on any real instance. Ask for a large page explicitly and
+// still page until we've seen totalRecords, so this stays correct at any size.
+const EXCLUSIONS_PAGE_SIZE = 1000;
+
+// Guards against a malformed totalRecords leaving us looping forever; 100 pages
+// at the size above is two orders of magnitude past any plausible exclusion list.
+const EXCLUSIONS_MAX_PAGES = 100;
+
 // Radarr's "Prevent movie from being added to Radarr by lists" checkbox writes to
 // the import list exclusions table. Radarr only honours it inside its own import
 // list sync, and we add movies via POST /api/v3/movie directly, so we have to
 // check the exclusions ourselves or deleted movies get re-added on every run.
+//
+// Uses /exclusions/paged because the unpaged GET /api/v3/exclusions is marked
+// [Obsolete("Deprecated")] in Radarr. Returns an empty set if the lookup fails:
+// that degrades to the previous behaviour (an excluded film may be re-added),
+// whereas treating a failure as "everything is excluded" would turn a transient
+// Radarr error into a silent no-op sync.
 export async function getExcludedTmdbIds(): Promise<Set<number>> {
     try {
-        const response = await axios.get('/api/v3/exclusions');
-        const exclusions = response.data;
+        const tmdbIds = new Set<number>();
+        let page = 1;
+        let totalRecords = 0;
+        // Counted separately from tmdbIds.size: duplicate or unusable tmdbIds
+        // would keep the set below totalRecords and loop until the page cap.
+        let recordsSeen = 0;
 
-        const tmdbIds = new Set<number>(
-            (Array.isArray(exclusions) ? exclusions : [])
-                .map((exclusion: any) => Number(exclusion?.tmdbId))
-                .filter((tmdbId: number) => Number.isInteger(tmdbId) && tmdbId > 0)
-        );
+        do {
+            const response = await axios.get('/api/v3/exclusions/paged', {
+                params: { page, pageSize: EXCLUSIONS_PAGE_SIZE }
+            });
+
+            const body = response.data;
+            const records = Array.isArray(body?.records) ? body.records : [];
+
+            for (const exclusion of records) {
+                const tmdbId = Number(exclusion?.tmdbId);
+                if (Number.isInteger(tmdbId) && tmdbId > 0) {
+                    tmdbIds.add(tmdbId);
+                }
+            }
+
+            // A page with no records means we're done, whatever totalRecords claims.
+            if (records.length === 0) {
+                break;
+            }
+
+            recordsSeen += records.length;
+            totalRecords = Number(body?.totalRecords);
+            page++;
+        } while (Number.isInteger(totalRecords) && recordsSeen < totalRecords && page <= EXCLUSIONS_MAX_PAGES);
 
         logger.debug(`Found ${tmdbIds.size} import list exclusions in Radarr`);
         return tmdbIds;

@@ -460,8 +460,8 @@ describe('radarr API', () => {
             return Promise.resolve({ data: [{ id: 1, path: '/movies' }] });
           case '/api/v3/tag':
             return Promise.resolve({ data: [{ id: 1, label: 'letterboxd' }, { id: 2, label: 'tag1' }, { id: 3, label: 'tag2' }] });
-          case '/api/v3/exclusions':
-            return Promise.resolve({ data: exclusions });
+          case '/api/v3/exclusions/paged':
+            return Promise.resolve({ data: { page: 1, pageSize: 1000, totalRecords: exclusions.length, records: exclusions } });
           default:
             return Promise.resolve({ data: [] });
         }
@@ -500,7 +500,7 @@ describe('radarr API', () => {
             return Promise.resolve({ data: [{ id: 1, path: '/movies' }] });
           case '/api/v3/tag':
             return Promise.resolve({ data: [{ id: 1, label: 'letterboxd' }] });
-          case '/api/v3/exclusions':
+          case '/api/v3/exclusions/paged':
             return Promise.reject(new Error('Network error'));
           default:
             return Promise.resolve({ data: [] });
@@ -523,22 +523,69 @@ describe('radarr API', () => {
   });
 
   describe('getExcludedTmdbIds', () => {
+    // Radarr returns exclusions in a paging envelope; one page unless told otherwise.
+    function mockExclusionPage(records: unknown[], totalRecords = records.length) {
+      return { data: { page: 1, pageSize: 1000, totalRecords, records } };
+    }
+
     it('should return a set of excluded tmdb ids', async () => {
-      mockAxiosInstance.get.mockResolvedValueOnce({
-        data: [
-          { id: 1, tmdbId: 123, movieTitle: 'Movie 1' },
-          { id: 2, tmdbId: 456, movieTitle: 'Movie 2' },
-        ],
-      });
+      mockAxiosInstance.get.mockResolvedValueOnce(mockExclusionPage([
+        { id: 1, tmdbId: 123, movieTitle: 'Movie 1' },
+        { id: 2, tmdbId: 456, movieTitle: 'Movie 2' },
+      ]));
 
       const result = await getExcludedTmdbIds();
 
       expect(result).toEqual(new Set([123, 456]));
-      expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/v3/exclusions');
+    });
+
+    // The unpaged GET /api/v3/exclusions is deprecated in Radarr, and the paged
+    // endpoint defaults to 10 records, so the page size has to be explicit.
+    it('should request the paged endpoint with an explicit page size', async () => {
+      mockAxiosInstance.get.mockResolvedValueOnce(mockExclusionPage([{ tmdbId: 123 }]));
+
+      await getExcludedTmdbIds();
+
+      expect(mockAxiosInstance.get).toHaveBeenCalledWith('/api/v3/exclusions/paged', {
+        params: { page: 1, pageSize: 1000 },
+      });
+    });
+
+    it('should follow pagination until every record has been seen', async () => {
+      mockAxiosInstance.get
+        .mockResolvedValueOnce({ data: { page: 1, pageSize: 2, totalRecords: 3, records: [{ tmdbId: 1 }, { tmdbId: 2 }] } })
+        .mockResolvedValueOnce({ data: { page: 2, pageSize: 2, totalRecords: 3, records: [{ tmdbId: 3 }] } });
+
+      await expect(getExcludedTmdbIds()).resolves.toEqual(new Set([1, 2, 3]));
+      expect(mockAxiosInstance.get).toHaveBeenCalledTimes(2);
+      expect(mockAxiosInstance.get).toHaveBeenLastCalledWith('/api/v3/exclusions/paged', {
+        params: { page: 2, pageSize: 1000 },
+      });
+    });
+
+    it('should stop paging when a page comes back empty', async () => {
+      // totalRecords overstates what the instance actually returns.
+      mockAxiosInstance.get
+        .mockResolvedValueOnce({ data: { totalRecords: 99, records: [{ tmdbId: 1 }] } })
+        .mockResolvedValueOnce({ data: { totalRecords: 99, records: [] } });
+
+      await expect(getExcludedTmdbIds()).resolves.toEqual(new Set([1]));
+      expect(mockAxiosInstance.get).toHaveBeenCalledTimes(2);
+    });
+
+    it('should not loop forever when duplicate tmdb ids never satisfy totalRecords', async () => {
+      // Two records per page that collapse to one id: paging must track records
+      // seen, not set size, or this never terminates.
+      mockAxiosInstance.get
+        .mockResolvedValueOnce({ data: { totalRecords: 4, records: [{ tmdbId: 7 }, { tmdbId: 7 }] } })
+        .mockResolvedValueOnce({ data: { totalRecords: 4, records: [{ tmdbId: 7 }, { tmdbId: 7 }] } });
+
+      await expect(getExcludedTmdbIds()).resolves.toEqual(new Set([7]));
+      expect(mockAxiosInstance.get).toHaveBeenCalledTimes(2);
     });
 
     it('should return an empty set when there are no exclusions', async () => {
-      mockAxiosInstance.get.mockResolvedValueOnce({ data: [] });
+      mockAxiosInstance.get.mockResolvedValueOnce(mockExclusionPage([]));
 
       await expect(getExcludedTmdbIds()).resolves.toEqual(new Set());
     });
@@ -551,20 +598,18 @@ describe('radarr API', () => {
     });
 
     it('should ignore entries with a missing or unusable tmdbId', async () => {
-      mockAxiosInstance.get.mockResolvedValueOnce({
-        data: [
-          { id: 1, tmdbId: 123 },
-          { id: 2, tmdbId: null },
-          { id: 3 },
-          { id: 4, tmdbId: 0 },
-          { id: 5, tmdbId: 'not-a-number' },
-        ],
-      });
+      mockAxiosInstance.get.mockResolvedValueOnce(mockExclusionPage([
+        { id: 1, tmdbId: 123 },
+        { id: 2, tmdbId: null },
+        { id: 3 },
+        { id: 4, tmdbId: 0 },
+        { id: 5, tmdbId: 'not-a-number' },
+      ]));
 
       await expect(getExcludedTmdbIds()).resolves.toEqual(new Set([123]));
     });
 
-    it('should tolerate a non-array response body', async () => {
+    it('should tolerate a response body with no records array', async () => {
       mockAxiosInstance.get.mockResolvedValueOnce({ data: null });
 
       await expect(getExcludedTmdbIds()).resolves.toEqual(new Set());

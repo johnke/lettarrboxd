@@ -234,6 +234,25 @@ docker run -d \
 | `FLARESOLVERR_MAX_TIMEOUT` | `60000` | Maximum time in milliseconds FlareSolverr may spend solving a challenge for a single request |
 | `DATA_DIR` | `/data` | Directory for storing application data. You generally do not need to worry about this. |
 
+## Excluding Movies
+
+If you delete a movie in Radarr and tick **"Prevent movie from being added to Radarr by lists"**, Lettarrboxd will not re-add it, even while the film is still on your Letterboxd list.
+
+That checkbox writes a row to Radarr's import list exclusions table. Radarr only consults that table inside its own import list sync, and Lettarrboxd adds movies by calling the Radarr API directly, so it checks the exclusion list itself before adding anything. Excluded films are skipped and logged:
+
+```
+[19:12:35.500] DEBUG: Found 371 import list exclusions in Radarr
+[19:12:35.501] INFO: Skipping Mamántula (TMDB: 1162791) because it is excluded in Radarr
+```
+
+This is the recommended way to keep a film off your Radarr instance without editing your Letterboxd list.
+
+A few things worth knowing:
+
+- **Exclusions are read fresh on every sync**, so adding or removing one takes effect on the next run — there is nothing to restart.
+- **Exclusions are managed in Radarr**, under Settings → Lists → List Exclusions. Lettarrboxd only reads them.
+- **If the exclusion lookup fails**, Lettarrboxd logs the error and continues the sync rather than stopping. The worst case is a previously excluded film being re-added, which you can undo by deleting it again; the alternative would be a sync that silently adds nothing whenever Radarr hiccups.
+
 ## Development
 
 ### Prerequisites
@@ -298,6 +317,10 @@ If the Release workflow fails, fix the cause and re-run it; no image tags move u
 - Verify your Radarr API key and URL are correct
 - Check that the quality profile name matches exactly (case-sensitive)
 - Ensure your Letterboxd list is public, or use a private list's "anyone with the link" share URL
+
+**A deleted movie keeps coming back**
+- Delete the movie in Radarr with "Prevent movie from being added to Radarr by lists" ticked — see [Excluding Movies](#excluding-movies)
+- Check the logs for `Error getting import list exclusions from Radarr`, which means the exclusion list could not be read and the sync continued without it
 
 **Docker container won't start**
 - Verify all required environment variables are set
